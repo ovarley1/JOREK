@@ -1,7 +1,15 @@
 module mod_preconditioner
 
+  use phys_module, only: n_fam_max
+
   private
   public initialize_preconditioner, reset_preconditioner, update_pc_rhs, gather_solution
+
+  ! The families as the deck gave them (full harmonic numbering), kept at the first call of set_evolving_families so that a
+  ! second call translates the deck's numbers again and not the ones already translated to slots
+  integer, save :: deck_modes_per_family(n_fam_max) = 0
+  integer, save :: deck_family_modes(n_fam_max,n_fam_max) = 0
+  logical, save :: deck_saved = .false.
 
   contains
 
@@ -74,15 +82,21 @@ module mod_preconditioner
   end subroutine initialize_preconditioner
 
 #ifndef DIRECT_CONSTRUCTION
-!> Linear run by mode family: one PC family per evolving cos/sin pair (i_tor = 2k, 2k+1, same n) and none for the frozen
-!! harmonics. A harmonic in no family has no PC rows, so GMRES keeps it at exactly 0 (see gather_solution and prec in
-!! mod_gmres2) and the PC is built and factorised for the evolving harmonics only. Sets the family arrays that
-!! distribute_modes reads, and pc%n_mode_families as a local count (the input n_mode_families is left alone).
+!> Linear run by mode family: the PC families of a linear run. A harmonic in no family has no PC rows, so GMRES keeps it at
+!! exactly 0 (see gather_solution and prec in mod_gmres2) and the PC is built and factorised for the evolving harmonics only.
+!! Sets the family arrays that distribute_modes reads, and pc%n_mode_families as a local count.
+!! - autodistribute_modes = .true. (deck default): one family per evolving cos/sin pair (i_tor = 2k, 2k+1, same n), weight 1.
+!!   The input n_mode_families is left alone.
+!! - autodistribute_modes = .false.: the deck's families are kept: n_mode_families, modes_per_family, mode_families_modes and
+!!   weights_per_family, with the modes in the normal full harmonic numbering (1 is n=0, n has 2n and 2n+1). The mode numbers
+!!   are translated through harm_slot (the identity, except with linear_compact). Families may overlap; a harmonic in no family
+!!   gets no PC rows. Fatal if a listed harmonic is frozen, a cos/sin pair is split inside a family, or the family count is out
+!!   of range.
 !! Runs on every rank, from harmonic_frozen and n_tor, which are identical on every rank (set by setup_linear_family).
 !! With manual ranks, ranks_per_family(1:nf) must sum to the number of MPI ranks.
   subroutine set_evolving_families(pc)
-    use phys_module, only: n_fam_max, harmonic_frozen, autodistribute_modes, autodistribute_ranks, ranks_per_family
-    use phys_module, only: modes_per_family, mode_families_modes, weights_per_family
+    use phys_module, only: harmonic_frozen, autodistribute_modes, autodistribute_ranks, ranks_per_family
+    use phys_module, only: modes_per_family, mode_families_modes, weights_per_family, n_mode_families
     use mod_parameters, only: n_tor
     use mod_linear_compact, only: harm_slot
     use data_structure, only: type_PRECOND
@@ -90,23 +104,70 @@ module mod_preconditioner
     implicit none
 
     type(type_PRECOND) :: pc
-    integer            :: k, nf, ierr
+    integer            :: k, f, m, h, partner, nf, ierr
+    logical            :: deck_families
 
-    ! --- Count the evolving pairs. n_tor is odd (n=0, then a cos/sin pair per n) and i_tor=1 (n=0) is always frozen.
-    nf = 0
-    do k = 1, (n_tor - 1)/2
-      if (harmonic_frozen(2*k) .neqv. harmonic_frozen(2*k + 1)) then
-        if (pc%my_id.eq.0) write(*,*) "FATAL: linear_pc_evolving: the cos/sin pair of harmonics is split by the freeze:", 2*k
+    deck_families = .not. autodistribute_modes
+
+    if (deck_families) then
+      ! --- The deck's families. Keep a copy of the deck's numbers: the arrays of phys_module are overwritten below.
+      if (.not. deck_saved) then
+        deck_modes_per_family = modes_per_family
+        deck_family_modes     = mode_families_modes
+        deck_saved            = .true.
+      endif
+      nf = n_mode_families
+      if ((nf < 1) .or. (nf > n_fam_max)) then
+        if (pc%my_id.eq.0) write(*,*) "FATAL: linear_pc_evolving: n_mode_families out of range:", nf, n_fam_max
         call MPI_Abort(MPI_COMM_WORLD, 6, ierr)
         stop
       endif
-      if (.not. harmonic_frozen(2*k)) nf = nf + 1
-    enddo
+      do f = 1, nf
+        if ((deck_modes_per_family(f) < 1) .or. (deck_modes_per_family(f) > n_fam_max)) then
+          if (pc%my_id.eq.0) write(*,*) "FATAL: linear_pc_evolving: modes_per_family out of range, family:", f, &
+                                        deck_modes_per_family(f)
+          call MPI_Abort(MPI_COMM_WORLD, 6, ierr)
+          stop
+        endif
+        do m = 1, deck_modes_per_family(f)
+          h = deck_family_modes(f,m)
+          if ((h < 1) .or. (h > n_tor)) then
+            if (pc%my_id.eq.0) write(*,*) "FATAL: linear_pc_evolving: harmonic out of range 1..n_tor in family", f, ":", h, n_tor
+            call MPI_Abort(MPI_COMM_WORLD, 6, ierr)
+            stop
+          endif
+          if (harmonic_frozen(h)) then
+            if (pc%my_id.eq.0) write(*,*) "FATAL: linear_pc_evolving: family", f, "lists the frozen harmonic", h
+            call MPI_Abort(MPI_COMM_WORLD, 6, ierr)
+            stop
+          endif
+          ! the partner of the cos/sin pair (2k, 2k+1) must be in the same family
+          partner = merge(h + 1, h - 1, mod(h,2) == 0)
+          if (.not. any(deck_family_modes(f,1:deck_modes_per_family(f)) == partner)) then
+            if (pc%my_id.eq.0) write(*,*) "FATAL: linear_pc_evolving: the cos/sin pair is split in family", f, ": harmonic", h, &
+                                          "without", partner
+            call MPI_Abort(MPI_COMM_WORLD, 6, ierr)
+            stop
+          endif
+        enddo
+      enddo
+    else
+      ! --- Count the evolving pairs. n_tor is odd (n=0, then a cos/sin pair per n) and i_tor=1 (n=0) is always frozen.
+      nf = 0
+      do k = 1, (n_tor - 1)/2
+        if (harmonic_frozen(2*k) .neqv. harmonic_frozen(2*k + 1)) then
+          if (pc%my_id.eq.0) write(*,*) "FATAL: linear_pc_evolving: the cos/sin pair of harmonics is split by the freeze:", 2*k
+          call MPI_Abort(MPI_COMM_WORLD, 6, ierr)
+          stop
+        endif
+        if (.not. harmonic_frozen(2*k)) nf = nf + 1
+      enddo
 
-    if ((nf < 1) .or. (nf > n_fam_max)) then
-      if (pc%my_id.eq.0) write(*,*) "FATAL: linear_pc_evolving: number of evolving families out of range:", nf, n_fam_max
-      call MPI_Abort(MPI_COMM_WORLD, 6, ierr)
-      stop
+      if ((nf < 1) .or. (nf > n_fam_max)) then
+        if (pc%my_id.eq.0) write(*,*) "FATAL: linear_pc_evolving: number of evolving families out of range:", nf, n_fam_max
+        call MPI_Abort(MPI_COMM_WORLD, 6, ierr)
+        stop
+      endif
     endif
 
     ! --- Every family needs at least one rank. distribute_ranks would exit with status 0 on a manual mismatch
@@ -128,22 +189,39 @@ module mod_preconditioner
       endif
     endif
 
-    ! --- Overwrite what the deck set: one family per evolving n, modes (2k, 2k+1), weight 1 (no overlap between families).
     ! --- The modes are the positions of the harmonics in the blocks of the global matrix: harm_slot is the identity, except with
     ! --- linear_compact where the frozen harmonics have no position and the evolving pair j sits in slots (2j-1, 2j).
-    nf = 0
-    do k = 1, (n_tor - 1)/2
-      if (harmonic_frozen(2*k)) cycle
-      nf = nf + 1
-      modes_per_family(nf)        = 2
-      mode_families_modes(nf,1:2) = (/ harm_slot(2*k), harm_slot(2*k + 1) /)
-      weights_per_family(nf)      = 1.d0
-    enddo
+    if (deck_families) then
+      ! --- the deck's families (modes_per_family, weights_per_family stay as given), harmonics translated to slots
+      do f = 1, nf
+        modes_per_family(f) = deck_modes_per_family(f)
+        do m = 1, deck_modes_per_family(f)
+          mode_families_modes(f,m) = harm_slot(deck_family_modes(f,m))
+        enddo
+      enddo
+    else
+      ! --- one family per evolving n, modes (2k, 2k+1), weight 1 (no overlap between families)
+      nf = 0
+      do k = 1, (n_tor - 1)/2
+        if (harmonic_frozen(2*k)) cycle
+        nf = nf + 1
+        modes_per_family(nf)        = 2
+        mode_families_modes(nf,1:2) = (/ harm_slot(2*k), harm_slot(2*k + 1) /)
+        weights_per_family(nf)      = 1.d0
+      enddo
+    endif
 
     if (pc%my_id.eq.0) then
-      if (.not. autodistribute_modes) write(*,*) "linear_pc_evolving: the manual mode families of the deck are overridden"
-      write(*,'(A,I0,A,I0,A)') " linear_pc_evolving: ", nf, " PC families, one per evolving n; the ", count(harmonic_frozen), &
-                               " frozen harmonics get no PC rows"
+      if (deck_families) then
+        write(*,'(A,I0,A,I0,A)') " linear_pc_evolving: ", nf, " PC families from the deck; the ", count(harmonic_frozen), &
+                                 " frozen harmonics get no PC rows"
+        do f = 1, nf
+          write(*,'(A,I0,A,100(1X,I0))') "   deck family ", f, ", harmonics:", deck_family_modes(f,1:deck_modes_per_family(f))
+        enddo
+      else
+        write(*,'(A,I0,A,I0,A)') " linear_pc_evolving: ", nf, " PC families, one per evolving n; the ", count(harmonic_frozen), &
+                                 " frozen harmonics get no PC rows"
+      endif
     endif
 
     pc%autodistribute_modes = .false.

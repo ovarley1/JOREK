@@ -12,6 +12,10 @@
 #include "StrumpackSparseSolverMPIDist.hpp"
 #include "sparse/CSRMatrix.hpp"
 #include <chrono>
+#include <cstdlib>
+#include <cstdio>
+#include <csignal>
+#include <execinfo.h>
 
 #include <sys/sysinfo.h>
 #include <unistd.h>
@@ -24,6 +28,19 @@
 
 using namespace strumpack;
 
+// Opt-in retry diagnostics. No handler or extra scans in ordinary runs.
+static volatile sig_atomic_t spk_diag_world_rank = -1;
+static void spk_diag_segv(int sig) {
+  char message[160];
+  int length = snprintf(message, sizeof(message),
+    "[CSR CHECK C++] SIGSEGV in STRUMPACK handoff, world rank %d; backtrace follows\n",
+    int(spk_diag_world_rank));
+  if (length > 0) write(STDERR_FILENO, message, size_t(length));
+  void* stack[48];
+  int frames = backtrace(stack, 48);
+  backtrace_symbols_fd(stack, frames, STDERR_FILENO);
+  _exit(128 + sig);
+}
 extern "C" void spk(void) {}
 
 extern "C" void spk_init(StrumpackSparseSolverMPIDist<double,int_all>** spss_, int** iparm_, MPI_Fint* comm_) {
@@ -110,7 +127,29 @@ extern "C" void spk_set_mat(int_all* n_, int_all** dist_, int_all** irn_, int_al
   }else
 #endif
   {
-    spss->set_distributed_csr_matrix(n, irn, jcn, val, dist);
+    const char* diagnostics = std::getenv("JOREK_CSR_CHECK");
+    const bool checking = diagnostics && std::string(diagnostics) == "1";
+    int rank = -1;
+    MPI_Comm family_comm = MPI_Comm_f2c(*comm_);
+    if (checking) {
+      int world_rank = -1;
+      MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
+      MPI_Comm_rank(family_comm, &rank);
+      spk_diag_world_rank = world_rank;
+      std::signal(SIGSEGV, spk_diag_segv);
+      std::cerr << "[CSR CHECK C++] world rank " << world_rank
+        << " family rank " << rank << " entering set_distributed_csr_matrix: rows=" << n
+        << " ptr_first=" << irn[0] << " ptr_last=" << irn[n]
+        << " dist_first=" << dist[0] << std::endl;
+    }
+    try {
+      spss->set_distributed_csr_matrix(n, irn, jcn, val, dist);
+    } catch (const std::exception& error) {
+      std::cerr << "[CSR CHECK C++] set_distributed_csr_matrix exception: " << error.what() << std::endl;
+      MPI_Abort(family_comm, 124);
+    }
+    if (checking) std::cerr << "[CSR CHECK C++] family rank " << rank
+      << " returned from set_distributed_csr_matrix" << std::endl;
   }
 
   t1 = std::chrono::steady_clock::now();
