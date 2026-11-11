@@ -321,9 +321,13 @@ module mod_strumpack
         a_mat%indexing = 0
       endif
       
+      ! Opt-in diagnostics for large manually coupled PC families. Validate
+      ! before the specialised block converter and before passing pointers to C++.
+      call strumpack_check_coo(a_mat, n_d, distr, spss%comm)
 #if (!defined(USEMKL))
       call convert_sorting(nnz=nnz_d, irn=a_mat%irn, jcn=a_mat%jcn, val=a_mat%val, block_size=a_mat%block_size)
 #endif
+      call strumpack_check_csr(a_mat, n_d, distr, spss%comm)
 
       irn_c = c_loc(a_mat%irn); jcn_c = c_loc(a_mat%jcn); val_c = c_loc(a_mat%val); dist_c = c_loc(distr)
       
@@ -345,6 +349,92 @@ module mod_strumpack
       return
     end subroutine strumpack_set_mat
     
+    ! Diagnostics are off in ordinary runs; JOREK_CSR_CHECK=1 enables them.
+    logical function strumpack_checks_enabled()
+      character(len=16) :: setting
+      integer :: status
+      call get_environment_variable('JOREK_CSR_CHECK', setting, status=status)
+      strumpack_checks_enabled = status == 0 .and. trim(setting) == '1'
+    end function strumpack_checks_enabled
+
+    ! Convert_sorting assumes that each block_size consecutive COO entries
+    ! belong to one row. Its stride must not silently combine different rows.
+    subroutine strumpack_check_coo(a, nlocal, distribution, comm)
+      use data_structure, only: type_SP_MATRIX
+      type(type_SP_MATRIX), intent(in) :: a
+      integer(kind=C_INT_ALL), intent(in) :: nlocal, distribution(:)
+      integer, intent(in) :: comm
+      integer :: rank, ierr, bad, global_bad, bs
+      integer(kind=int_all) :: i, j, first_bad, rowlo, rowhi, collo, colhi
+
+      if (.not. strumpack_checks_enabled()) return
+      call MPI_Comm_rank(comm, rank, ierr)
+      bad = 0; first_bad = 0; bs = a%block_size
+      rowlo = minval(a%irn(1:a%nnz)); rowhi = maxval(a%irn(1:a%nnz))
+      collo = minval(a%jcn(1:a%nnz)); colhi = maxval(a%jcn(1:a%nnz))
+      if (a%indexing /= 0 .or. rowlo /= 0 .or. rowhi /= nlocal-1) bad = ior(bad, 1)
+      if (collo < 0 .or. colhi >= distribution(size(distribution))) bad = ior(bad, 2)
+      if (bs < 1) then
+        bad = ior(bad, 4)
+      else if (mod(a%nnz, int(bs,kind(a%nnz))) /= 0) then
+        bad = ior(bad, 4)
+      else
+        do i = 1, a%nnz, bs
+          do j = i+1, i+bs-1
+            if (a%irn(j) /= a%irn(i)) then
+              bad = ior(bad, 8); first_bad = i
+              exit
+            endif
+          enddo
+          if (first_bad /= 0) exit
+        enddo
+      endif
+      call MPI_Allreduce(bad, global_bad, 1, MPI_INTEGER, MPI_BOR, comm, ierr)
+      write(*,'(A,I0,A,I0,A,I0,A,I0,A,2(I0,1X),A,2(I0,1X),A,I0,A,I0)') &
+        '[CSR CHECK] family rank ', rank, ' COO nlocal=', nlocal, ' nnz=', a%nnz, ' bs=', bs, &
+        ' rows=', rowlo, rowhi, ' cols=', collo, colhi, ' first_bad_group=', first_bad, ' flags=', bad
+      flush(6)
+      if (global_bad /= 0) call MPI_Abort(comm, 121, ierr)
+    end subroutine strumpack_check_coo
+
+    subroutine strumpack_check_csr(a, nlocal, distribution, comm)
+      use data_structure, only: type_SP_MATRIX
+      use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+      type(type_SP_MATRIX), intent(in) :: a
+      integer(kind=C_INT_ALL), intent(in) :: nlocal, distribution(:)
+      integer, intent(in) :: comm
+      integer :: rank, ierr, bad, global_bad
+      integer(kind=int_all) :: i, firstptr, lastptr, nonfinite
+
+      if (.not. strumpack_checks_enabled()) return
+      call MPI_Comm_rank(comm, rank, ierr)
+      bad = 0; nonfinite = 0
+      if (nlocal < 0 .or. size(a%irn,kind=int_all) < nlocal+1) bad = ior(bad, 1)
+      call MPI_Allreduce(bad, global_bad, 1, MPI_INTEGER, MPI_BOR, comm, ierr)
+      if (global_bad /= 0) then
+        write(*,*) '[CSR CHECK] invalid row-pointer allocation on family rank ', rank
+        flush(6)
+        call MPI_Abort(comm, 122, ierr)
+      endif
+      firstptr = a%irn(1); lastptr = a%irn(nlocal+1)
+      if (firstptr /= 1 .or. lastptr-firstptr /= a%nnz) bad = ior(bad, 2)
+      do i = 1, nlocal
+        if (a%irn(i+1) < a%irn(i)) bad = ior(bad, 4)
+        if (a%irn(i) < firstptr .or. a%irn(i+1) > lastptr) bad = ior(bad, 8)
+      enddo
+      if (nlocal /= distribution(rank+2)-distribution(rank+1)) bad = ior(bad, 16)
+      do i = 1, a%nnz
+        if (a%jcn(i) < 0 .or. a%jcn(i) >= distribution(size(distribution))) bad = ior(bad, 32)
+        if (.not. ieee_is_finite(a%val(i))) nonfinite = nonfinite+1
+      enddo
+      if (nonfinite /= 0) bad = ior(bad, 64)
+      call MPI_Allreduce(bad, global_bad, 1, MPI_INTEGER, MPI_BOR, comm, ierr)
+      write(*,'(A,I0,A,I0,A,I0,A,I0,A,I0,A,I0)') '[CSR CHECK] family rank ', rank, &
+        ' CSR nlocal=', nlocal, ' ptr_first=', firstptr, ' ptr_last=', lastptr, ' nonfinite=', nonfinite, ' flags=', bad
+      flush(6)
+      if (global_bad /= 0) call MPI_Abort(comm, 123, ierr)
+    end subroutine strumpack_check_csr
+
     subroutine strumpack_analyze(spss)
       use data_structure, only: type_SP_MATRIX
 
