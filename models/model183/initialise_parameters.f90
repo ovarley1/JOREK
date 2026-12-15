@@ -159,7 +159,7 @@ if (my_id .eq. 0) then
     read(5,in1)
   endif
 
-  if ( ( n_tor .eq. 1 ) .and. freeboundary .and. (.not. freeboundary_equil) ) then
+  if ( ( n_tor .eq. 1 ) .and. freeboundary .and. (.not. freeboundary_equil) .and. (.not. CARIDDI_mode) ) then
     write(*,*) 'WARNING: The parameter freeboundary is automatically changed to .false. since n_tor==1 and freeboundary_equil is .false.'
     freeboundary= .false.
   end if

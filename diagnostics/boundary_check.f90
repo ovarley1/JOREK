@@ -164,7 +164,7 @@ subroutine boundary_check(my_id)
             ! --- Determine B_{||,v} as prescribed by the vacuum.
             B_par_v_tmp = 0.d0
             if ( resistive_wall ) then
-              if (  (l_tor == 1) .and. (.not. starwall_equil_coils)  )  then
+              if (  (l_tor == 1) .and. (.not. starwall_equil_coils) .and. allocated(bext_tan) .and. allocated(I_coils)  )  then
 
                 if (i_resp>=sr%a_ey%ind_start .AND. i_resp<=sr%a_ey%ind_end) then
                   B_par_v_tmp = basfunc_i * (                                                      &
@@ -185,7 +185,7 @@ subroutine boundary_check(my_id)
               end if
             else ! if ( resistive_wall ) then
 
-              if (  (l_tor == 1) .and. (.not. starwall_equil_coils)  )  then
+              if (  (l_tor == 1) .and. (.not. starwall_equil_coils) .and. allocated(bext_tan) .and. allocated(I_coils)  )  then
                 
                 if (i_resp>=sr%a_ey%ind_start .AND. i_resp<=sr%a_ey%ind_end) then
                   B_par_v_tmp = basfunc_i * (                                                      &

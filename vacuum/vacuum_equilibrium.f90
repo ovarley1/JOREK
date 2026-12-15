@@ -32,6 +32,9 @@ module vacuum_equilibrium
     
     if ( sr%n_tor == 0 ) return
     if ( sr%i_tor(1) /= 1 ) return ! external fields not necessary in this case
+#ifdef STELLARATOR_MODEL
+    if ( CARIDDI_mode .and. (sr%ncoil == 0) ) return ! no-wall stellarator CARIDDI has no PF coils
+#endif
     
     if (sr%ncoil /= 0 ) starwall_equil_coils = .true.  ! Use STARWALL PF coils if provided
     
