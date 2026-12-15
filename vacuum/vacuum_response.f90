@@ -430,7 +430,7 @@ module vacuum_response
     end if 
           
     call MPI_COMM_SIZE(MPI_COMM_WORLD, ntasks, ierr)  
-    call MPI_BCAST(disp, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+    call MPI_BCAST(disp, 1, MPI_OFFSET, 0, MPI_COMM_WORLD, ierr)
 
     if(row_wise) then ! If we read matrix rowwise
       float2d%step       = dim(1) / ntasks
@@ -453,10 +453,13 @@ module vacuum_response
       call  alloc_distr(my_id, float2d, (/read_len, dim(2)/) , row_wise)
     end if
     
-    call MPI_TYPE_CREATE_SUBARRAY(2,dim,loc_sizes,loc_starts,MPI_ORDER_FORTRAN,MPI_DOUBLE_PRECISION,my_subarray,ierr)
-    call MPI_Type_commit(my_subarray,ierr)
-
-    call MPI_File_set_view(filehandle, disp, MPI_DOUBLE_PRECISION, my_subarray, "native", MPI_INFO_NULL, ierr)
+    if (local_num_elements > 0) then
+      call MPI_TYPE_CREATE_SUBARRAY(2,dim,loc_sizes,loc_starts,MPI_ORDER_FORTRAN,MPI_DOUBLE_PRECISION,my_subarray,ierr)
+      call MPI_Type_commit(my_subarray,ierr)
+      call MPI_File_set_view(filehandle, disp, MPI_DOUBLE_PRECISION, my_subarray, "native", MPI_INFO_NULL, ierr)
+    else
+      call MPI_File_set_view(filehandle, disp, MPI_DOUBLE_PRECISION, MPI_DOUBLE_PRECISION, "native", MPI_INFO_NULL, ierr)
+    end if
 
     ! -----------------------------------
     ! The following is a work around for an Intel MPI limitation not allowing to read more than 2 GB
@@ -513,10 +516,11 @@ module vacuum_response
       
     !The following line can replace the workaround in the future
     !call MPI_File_read_all(filehandle, float2d%loc_mat, loc_sizes(1)*loc_sizes(2), MPI_DOUBLE_PRECISION,status, ierr)
-    disp = disp + sizeof(1.d0)*dim(1)*dim(2)
+    disp = disp + sizeof(1.d0) * int(dim(1), MPI_OFFSET_KIND) * int(dim(2), MPI_OFFSET_KIND)
 
     ! Return to ordinary file view
     call MPI_File_set_view(filehandle, disp, MPI_BYTE, MPI_BYTE,"native",MPI_INFO_NULL, ierr)
+    if (local_num_elements > 0) call MPI_Type_free(my_subarray, ierr)
 
     if ( vacuum_debug  .and. (my_id==0) ) write(*,'(3x,"Read: ",A24,"> type ",A," size",2I7)')name,&
       trim(datatype), d(1:nd)
