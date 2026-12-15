@@ -45,7 +45,7 @@ module vacuum
   real*8, allocatable  :: response_m_eq(:,:)             !< Response matrix for vacuum_equil
 
   !> @name Equilibrium coil contributions
-  integer             :: n_coils                         !< number of poloidal field coils in coil_field.dat
+  integer             :: n_coils = 0                     !< number of poloidal field coils in coil_field.dat
   integer             :: n_pf_coils                      !< number of poloidal field coils
   logical             :: starwall_equil_coils            !< specify wheter the equilibrium PF coils will be given by STARWALL or not
   logical             :: find_pf_coil_currents           !< search for optimal pf_coil currents to build a free-bnd equil? [[jorek-starwall-faqs|fbnd_eq_FAQs]]
@@ -440,6 +440,7 @@ module vacuum
     FB_Zaxis_integral    = 0.d0
     n_feedback_vertical  = 1
     start_VFB            = 10
+    n_coils              = 0
     n_pf_coils = 0
     
     n_iter_freeb         = 900

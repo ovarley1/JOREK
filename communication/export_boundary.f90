@@ -35,8 +35,8 @@ subroutine export_boundary(node_list, boundary_list, bnd_node_list)
       boundary_list%bnd_element(i)%size(1,1:2), &
       node_list%node(iv2)%x(:,1,1),             &
       node_list%node(iv2)%x(:,1,2),             &
-      node_list%node(iv2)%x(:,idir1,1),         &
-      node_list%node(iv2)%x(:,idir1,2),         &
+      node_list%node(iv2)%x(:,idir2,1),         &
+      node_list%node(iv2)%x(:,idir2,2),         &
       boundary_list%bnd_element(i)%size(2,1:2) 
 
   end do

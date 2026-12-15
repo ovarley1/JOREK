@@ -776,6 +776,17 @@ module vacuum_response
         is_sin  = i_starw - 2 * n
         i_starw = 2 * n/n_period + is_sin
         if ( (mod(n, n_period) /= 0) .or. (i_starw < 1) .or. (i_starw > n_tor) ) then
+#ifdef STELLARATOR_MODEL
+          if ( CARIDDI_mode ) then
+            write(*,*) 'ERROR: CARIDDI response harmonic has no JOREK equivalent!'
+            write(*,*) '       Compacting sr%i_tor would misalign i_resp/j_resp against sr%n_tor0.'
+            write(*,*) 'i_starw    =', sr%i_tor(i)
+            write(*,*) 'n          =', n
+            write(*,*) 'n_period   =', n_period
+            write(*,*) 'n_tor      =', n_tor
+            call MPI_Abort(MPI_COMM_WORLD, 1, err)
+          end if
+#endif
           write(*,*) 'WARNING: STARWALL harmonic has no JOREK equivalent!'
           write(*,*) 'i_starw    =', sr%i_tor(i)
           write(*,*) 'n_period   =', n_period
