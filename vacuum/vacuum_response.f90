@@ -1956,14 +1956,16 @@ module vacuum_response
     real*8   :: dA                          ! factor from definition of dA
     real*8   :: x_s(n_gauss), y_s(n_gauss)  ! values of dR/ds and dZ/ds at Gaussian points
 #ifdef STELLARATOR_MODEL
-    real*8   :: x_g(n_gauss)                ! values of R at Gaussian points
+    real*8, allocatable :: dA_3d(:,:,:)     ! 3D surface Jacobian / F0 at (m_plane, ms, m_bndelem)
+    real*8              :: R_3d(n_plane, n_gauss), R_s_3d(n_plane, n_gauss), Z_s_3d(n_plane, n_gauss)
+    real*8              :: R_p_3d(n_plane, n_gauss), Z_p_3d(n_plane, n_gauss)
 #endif
     real*8   :: common_prefactor
     integer  :: m_bndelem                   ! Boundary element index
     type(type_bnd_element) :: bndelem_m     ! Boundary element corresponding to index m_bndelem
     integer  :: ms                          ! Gauss point index
     integer  :: m_plane                     ! Toroidal plane index
-    integer  :: sparsepos_jp, sparsepos_pp  ! Position of lhs contribution in the sparse matrix
+    integer(kind=int_all) :: sparsepos_jp, sparsepos_pp  ! Position of lhs contribution in the sparse matrix
     integer  :: blockpos_jp, blockpos_pp    ! Position of respective block in sparse matrix
     !   --- Test function related quantities
     integer  :: l_vertex, l_dof, l_dir, l_node, l_node_bnd, l_index, l_tor, l_row_j, l_row_psi
@@ -2038,6 +2040,23 @@ module vacuum_response
           Y_coils0(:), .true., rhs_contrib_arr, .true.)
     end if
 
+#ifdef STELLARATOR_MODEL
+    ! --- Precompute 3D surface Jacobian J_S(s,phi)/F0 for model 183 CARIDDI mode
+    if ( CARIDDI_mode ) then
+      allocate(dA_3d(n_plane, n_gauss, bnd_elm_list%n_bnd_elements))
+      do m_bndelem = 1, bnd_elm_list%n_bnd_elements
+        bndelem_m = bnd_elm_list%bnd_element(m_bndelem)
+        call det_coord_bnd_3d(bndelem_m, node_list, R=R_3d, R_s=R_s_3d, Z_s=Z_s_3d, R_p=R_p_3d, Z_p=Z_p_3d)
+        do ms = 1, n_gauss
+          do m_plane = 1, n_plane
+            dA_3d(m_plane, ms, m_bndelem) = sqrt( R_3d(m_plane, ms)**2 * (R_s_3d(m_plane, ms)**2 + Z_s_3d(m_plane, ms)**2) &
+              + (R_s_3d(m_plane, ms) * Z_p_3d(m_plane, ms) - Z_s_3d(m_plane, ms) * R_p_3d(m_plane, ms))**2 ) / F0
+          end do
+        end do
+      end do
+    end if
+#endif
+
 #ifdef __GFORTRAN__
     wgauss_copy(1:4) = wgauss(1:4)
 #endif
@@ -2051,13 +2070,10 @@ module vacuum_response
     !$omp   wgauss_copy,                                                                                      &
 #endif
 #ifdef STELLARATOR_MODEL
-    !$omp   F0, CARIDDI_mode,                                                                                 &
+    !$omp   CARIDDI_mode, dA_3d,                                                                              &
 #endif
     !$omp   starwall_equil_coils,  Y_coils0,rhs_contrib_arr, resistive_wall) &
     !$omp private(m_bndelem, bndelem_m, x_s, y_s, l_vertex, l_dof, l_node,l_dir, l_node_bnd,                  &
-#ifdef STELLARATOR_MODEL
-    !$omp   x_g,                                                                                              &
-#endif
     !$omp   l_index, l_size, l_tor, l_row_j, l_row_psi, ms, dA, m_plane,common_prefactor,                     &
     !$omp   testfunc_l, i_vertex, i_dof, i_node, i_dir, i_node_bnd, i_index, i_size, i_starwall,              &
     !$omp   i_tor, i_resp, i_resp_old, i_resp_0, basfunc_i, j_node_bnd, j_dof, j_node, j_dir,                 &
@@ -2071,15 +2087,17 @@ module vacuum_response
         L_LV: do l_vertex = 1, 2 ! (loop over nodes in element m_bndelem)
           L_LD: do l_dof = 1, 2 ! (loop over node dofs)
 
+#ifdef STELLARATOR_MODEL
+            ! --- Skip fixed-boundary test harmonics so 3D J_S(s,phi) coupling never writes into penalized rows.
+            !     Placed inside L_LD (rather than between L_LS and L_LV) to keep collapse(4) perfectly nested.
+            if ( CARIDDI_mode .and. (.not. is_freebound(l_tor, var_zj)) ) cycle
+#endif
+
             bndelem_m = bnd_elm_list%bnd_element(m_bndelem)
 
-            ! --- Determine the values of R,s and Z,s (and R in stellarator CARIDDI mode) at the Gaussian points.
+            ! --- Determine the values of R,s and Z,s at the Gaussian points (skipped in 3D CARIDDI mode).
 #ifdef STELLARATOR_MODEL
-            if ( CARIDDI_mode ) then
-              call det_coord_bnd(bndelem_m, node_list, R=x_g, R_S=x_s, Z_S=y_s)
-            else
-              call det_coord_bnd(bndelem_m, node_list, R_S=x_s, Z_S=y_s)
-            end if
+            if ( .not. CARIDDI_mode ) call det_coord_bnd(bndelem_m, node_list, R_S=x_s, Z_S=y_s)
 #else
             call det_coord_bnd(bndelem_m, node_list, R_S=x_s, Z_S=y_s)
 #endif
@@ -2132,20 +2150,19 @@ module vacuum_response
 
                     ! --- Integration factor from the definition of dA:
                     !     int dA = sum_{m_bndelem} int ds int dphi  sqrt{(R,s)^2 + (Z,s)^2}
-                    !     In stellarator CARIDDI mode (model 183), the axisymmetric surface measure is
-                    !     R * sqrt{(R,s)^2 + (Z,s)^2} and stored psi_J = F0 * Psi gives 1/F0.
+                    !     In stellarator CARIDDI mode (model 183), dA_3d(m_plane, ms, m_bndelem) = J_S(s,phi) / F0.
 #ifdef STELLARATOR_MODEL
-                    if ( CARIDDI_mode ) then
-                      dA = x_g(ms) * sqrt(x_s(ms)**2 + y_s(ms)**2) / F0
-                    else
-                      dA = sqrt(x_s(ms)**2 + y_s(ms)**2)
-                    end if
+                    if ( .not. CARIDDI_mode ) dA = sqrt(x_s(ms)**2 + y_s(ms)**2)
 #else
                     dA = sqrt(x_s(ms)**2 + y_s(ms)**2)
 #endif
 
                     ! --- Loop over toroidal planes -- integration in phi-direction
                     L_MP: do m_plane = 1, n_plane
+
+#ifdef STELLARATOR_MODEL
+                      if ( CARIDDI_mode ) dA = dA_3d(m_plane, ms, m_bndelem)
+#endif
 
                       ! --- Evaluate test function at current position
                       testfunc_l = H1(l_vertex,l_dof,ms) * l_size * HZ(l_tor,m_plane)
@@ -2243,6 +2260,9 @@ module vacuum_response
 
     if ( allocated(psibnd_vec ) ) deallocate( psibnd_vec  )
     if ( allocated(dpsibnd_vec) ) deallocate( dpsibnd_vec )
+#ifdef STELLARATOR_MODEL
+    if ( allocated(dA_3d      ) ) deallocate( dA_3d       )
+#endif
 
   end subroutine vacuum_boundary_integral
   
@@ -2290,6 +2310,65 @@ module vacuum_response
     end do
     
   end subroutine det_coord_bnd
+
+
+
+  !> Determine the 3D values of \f$R\f$, \f$Z\f$, \f$\partial R/\partial s\f$, \f$\partial Z/\partial s\f$,
+  !! \f$\partial R/\partial \phi\f$, and \f$\partial Z/\partial \phi\f$ on all toroidal planes and
+  !! Gaussian points of a given boundary element using the stellarator coordinate basis (HZ_coord/HZ_coord_p).
+  subroutine det_coord_bnd_3d(bndelem, node_list, R, Z, R_s, Z_s, R_p, Z_p)
+
+    use mod_parameters,    only: n_plane, n_coord_tor
+    use gauss,             only: n_gauss
+    use data_structure,    only: type_bnd_element, type_node_list
+    use basis_at_gaussian, only: H1, H1_s, HZ_coord, HZ_coord_p
+
+    implicit none
+
+    ! --- Routine parameters
+    type(type_bnd_element), intent(in)  :: bndelem                  !< Boundary element to be considered.
+    type(type_node_list),   intent(in)  :: node_list                !< List of grid nodes
+    real*8, optional,       intent(out) :: R  (n_plane, n_gauss)    !< Values of R on (phi, s) points
+    real*8, optional,       intent(out) :: Z  (n_plane, n_gauss)    !< Values of Z on (phi, s) points
+    real*8, optional,       intent(out) :: R_s(n_plane, n_gauss)    !< Values of dR/ds on (phi, s) points
+    real*8, optional,       intent(out) :: Z_s(n_plane, n_gauss)    !< Values of dZ/ds on (phi, s) points
+    real*8, optional,       intent(out) :: R_p(n_plane, n_gauss)    !< Values of dR/dphi on (phi, s) points
+    real*8, optional,       intent(out) :: Z_p(n_plane, n_gauss)    !< Values of dZ/dphi on (phi, s) points
+
+    ! --- Local variables
+    integer :: k_vertex, k_dof, k_node, k_dir, ms, mp, in_tor
+    real*8  :: k_size, x_r, x_z
+
+    if ( present(R  ) ) R   = 0.d0
+    if ( present(Z  ) ) Z   = 0.d0
+    if ( present(R_s) ) R_s = 0.d0
+    if ( present(Z_s) ) Z_s = 0.d0
+    if ( present(R_p) ) R_p = 0.d0
+    if ( present(Z_p) ) Z_p = 0.d0
+
+    do k_vertex = 1, 2
+      do k_dof = 1, 2
+        k_node = bndelem%vertex(k_vertex)
+        k_dir  = bndelem%direction(k_vertex, k_dof)
+        k_size = bndelem%size(k_vertex, k_dof)
+        do ms = 1, n_gauss
+          do mp = 1, n_plane
+            do in_tor = 1, n_coord_tor
+              x_r = node_list%node(k_node)%x(in_tor, k_dir, 1) * k_size
+              x_z = node_list%node(k_node)%x(in_tor, k_dir, 2) * k_size
+              if ( present(R  ) ) R  (mp, ms) = R  (mp, ms) + x_r * H1  (k_vertex, k_dof, ms) * HZ_coord  (in_tor, mp)
+              if ( present(Z  ) ) Z  (mp, ms) = Z  (mp, ms) + x_z * H1  (k_vertex, k_dof, ms) * HZ_coord  (in_tor, mp)
+              if ( present(R_s) ) R_s(mp, ms) = R_s(mp, ms) + x_r * H1_s(k_vertex, k_dof, ms) * HZ_coord  (in_tor, mp)
+              if ( present(Z_s) ) Z_s(mp, ms) = Z_s(mp, ms) + x_z * H1_s(k_vertex, k_dof, ms) * HZ_coord  (in_tor, mp)
+              if ( present(R_p) ) R_p(mp, ms) = R_p(mp, ms) + x_r * H1  (k_vertex, k_dof, ms) * HZ_coord_p(in_tor, mp)
+              if ( present(Z_p) ) Z_p(mp, ms) = Z_p(mp, ms) + x_z * H1  (k_vertex, k_dof, ms) * HZ_coord_p(in_tor, mp)
+            end do
+          end do
+        end do
+      end do
+    end do
+
+  end subroutine det_coord_bnd_3d
   
   
   
