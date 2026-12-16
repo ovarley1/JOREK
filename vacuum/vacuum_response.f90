@@ -1923,7 +1923,11 @@ module vacuum_response
     use gauss,          only: n_gauss, xgauss, wgauss
     use global_distributed_matrix, only: det_row_col, det_sparse_pos
     use basis_at_gaussian, only: H1, H1_s, HZ
+#ifdef STELLARATOR_MODEL
+    use phys_module, only: t_now, t_start, F0
+#else
     use phys_module, only: t_now, t_start
+#endif
     use mpi_mod
     use mod_integer_types
 
@@ -1951,6 +1955,9 @@ module vacuum_response
     real*8   :: basfunc_i                   ! b_i in documentation
     real*8   :: dA                          ! factor from definition of dA
     real*8   :: x_s(n_gauss), y_s(n_gauss)  ! values of dR/ds and dZ/ds at Gaussian points
+#ifdef STELLARATOR_MODEL
+    real*8   :: x_g(n_gauss)                ! values of R at Gaussian points
+#endif
     real*8   :: common_prefactor
     integer  :: m_bndelem                   ! Boundary element index
     type(type_bnd_element) :: bndelem_m     ! Boundary element corresponding to index m_bndelem
@@ -2043,8 +2050,14 @@ module vacuum_response
 #ifdef __GFORTRAN__
     !$omp   wgauss_copy,                                                                                      &
 #endif
+#ifdef STELLARATOR_MODEL
+    !$omp   F0, CARIDDI_mode,                                                                                 &
+#endif
     !$omp   starwall_equil_coils,  Y_coils0,rhs_contrib_arr, resistive_wall) &
     !$omp private(m_bndelem, bndelem_m, x_s, y_s, l_vertex, l_dof, l_node,l_dir, l_node_bnd,                  &
+#ifdef STELLARATOR_MODEL
+    !$omp   x_g,                                                                                              &
+#endif
     !$omp   l_index, l_size, l_tor, l_row_j, l_row_psi, ms, dA, m_plane,common_prefactor,                     &
     !$omp   testfunc_l, i_vertex, i_dof, i_node, i_dir, i_node_bnd, i_index, i_size, i_starwall,              &
     !$omp   i_tor, i_resp, i_resp_old, i_resp_0, basfunc_i, j_node_bnd, j_dof, j_node, j_dir,                 &
@@ -2060,8 +2073,16 @@ module vacuum_response
 
             bndelem_m = bnd_elm_list%bnd_element(m_bndelem)
 
-            ! --- Determine the values of R,s and Z,s at the Gaussian points.
+            ! --- Determine the values of R,s and Z,s (and R in stellarator CARIDDI mode) at the Gaussian points.
+#ifdef STELLARATOR_MODEL
+            if ( CARIDDI_mode ) then
+              call det_coord_bnd(bndelem_m, node_list, R=x_g, R_S=x_s, Z_S=y_s)
+            else
+              call det_coord_bnd(bndelem_m, node_list, R_S=x_s, Z_S=y_s)
+            end if
+#else
             call det_coord_bnd(bndelem_m, node_list, R_S=x_s, Z_S=y_s)
+#endif
 
             l_node      = bndelem_m%vertex(l_vertex)
             l_dir       = bndelem_m%direction(l_vertex,l_dof)
@@ -2111,7 +2132,17 @@ module vacuum_response
 
                     ! --- Integration factor from the definition of dA:
                     !     int dA = sum_{m_bndelem} int ds int dphi  sqrt{(R,s)^2 + (Z,s)^2}
+                    !     In stellarator CARIDDI mode (model 183), the axisymmetric surface measure is
+                    !     R * sqrt{(R,s)^2 + (Z,s)^2} and stored psi_J = F0 * Psi gives 1/F0.
+#ifdef STELLARATOR_MODEL
+                    if ( CARIDDI_mode ) then
+                      dA = x_g(ms) * sqrt(x_s(ms)**2 + y_s(ms)**2) / F0
+                    else
+                      dA = sqrt(x_s(ms)**2 + y_s(ms)**2)
+                    end if
+#else
                     dA = sqrt(x_s(ms)**2 + y_s(ms)**2)
+#endif
 
                     ! --- Loop over toroidal planes -- integration in phi-direction
                     L_MP: do m_plane = 1, n_plane
