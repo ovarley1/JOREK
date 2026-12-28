@@ -147,7 +147,7 @@ module mod_equations
   type(algexpr), parameter, private :: zero       = algexpr(basic=.true., var=var_zero)
 
   type(const), private :: tstep, zeta, theta 
-  type(const), private :: visco_num, visco_par, visco_par_par, visco_par_num, nu_phi_source, eta_num, D_perp_num, k_perp_num, gamma, reta, tauIC
+  type(const), private :: visco_num, visco_par, visco_par_par, visco_par_num, nu_phi_source, eta_num, D_perp_num, k_perp_num, gamma, reta, tauIC, vpar_ExB
   
   type(algexpr), public  :: rhs_semianalytic(n_var)
   type(algexpr), public  :: amat_semianalytic(n_var, n_var)
@@ -168,7 +168,7 @@ module mod_equations
     use phys_module, only: time_evol_zeta, time_evol_theta, Igamma => gamma, Itstep => tstep, Ivisco_num => visco_num,    &
                            Ivisco_par => visco_par, Ivisco_par_par => visco_par_par, Ivisco_par_num => visco_par_num,     &
                            Ieta_num => eta_num, ID_perp_num => D_perp_num, zk_perp_num,  &
-                           Ieta => eta, eta_ohmic, Inu_phi_source => nu_phi_source, ItauIC => tauIC
+                           Ieta => eta, eta_ohmic, Inu_phi_source => nu_phi_source, ItauIC => tauIC, Ivpar_ExB => vpar_ExB
     implicit none
     
     integer  :: i, i_var, j_var
@@ -195,6 +195,7 @@ module mod_equations
     k_perp_num       = const(value = zk_perp_num,       token = "zk_perp_num"  )
     gamma            = const(value = Igamma,            token = "gamma"        )
     tauIC            = const(value = ItauIC,            token = "tauIC"        )    ! Diamagnetic drift constant
+    vpar_ExB         = const(value = Ivpar_ExB,         token = "vpar_ExB"     )    ! E x B advection of v_par switch
     if (Ieta .ne. 0.d0) then
       reta           = const(value = eta_ohmic/Ieta,  token = "reta")
     else
@@ -606,7 +607,7 @@ module mod_equations
     !#                                                                                                 #
     !#    Missing terms:                                                                               #
     !#      - rho inprod(Psi, dPhi_dt)                                                                 #
-    !#      - rho omega x v                                                                            #
+    !#      - rho omega x v (except E x B advection of v_par when vpar_ExB = 1)                        #
     !#      - v_ExB div(rho v)                                                                         #
     !#      - v_ExB d(rho)_dt                                                                          #
     !#                                                                                                 #
@@ -617,6 +618,7 @@ module mod_equations
       rhs_semianalytic(var_vpar) = tstep*(vpar2/2.0 * Bv_parderiv(v*rho0)                                     &     ! 1/2 rho grad(v^2)  6
                                  - vpar2*Bv_pbrack(Psi0, rho0*v)/2.0                                          &     ! 1/2 rho grad(v^2)  7
                                  - v*div_rhov0*vpar0*B2                                                       &     ! vpar div(rho v)  4
+                                 - vpar_ExB*v*rho0*B2*Bv_pbrack(vpar0, Phi0)/Bv2                              &     ! rho B2 (v_ExB . grad vpar)
                                  - visco_par*gradprod(v, vpar0)                                               &     ! ad-hoc parallel viscosity  10
                                  - (visco_par_par-visco_par)*B0_parderiv(v)*B0_parderiv(vpar0)/B2             &     ! ad-hoc parallel viscosity
                                  - visco_par_num*Lap(v)*Lap(vpar0))                                           &     ! ad-hoc parallel hyper viscosity
@@ -631,22 +633,26 @@ module mod_equations
                                             - vpar2_Psi*Bv_pbrack(Psi0, rho0*v)/2.0                           &     ! 1/2 rho grad(v^2)
                                             - v*div_rhov_Psi*vpar0*B2                                         &     ! vpar div(rho v)
                                             - v*div_rhov0*vpar0*B2_psi                                        &     ! vpar div(rho v)
+                                            - vpar_ExB*v*rho0*B2_psi*Bv_pbrack(vpar0, Phi0)/Bv2               &     ! rho B2 (v_ExB . grad vpar)
                                             - (visco_par_par-visco_par)*gradDgrad_par(v,vpar0))                     ! ad-hoc parallel viscosity                                                                 
 
       amat_semianalytic(var_vpar, var_Phi)  = -tstep*theta*(vpar2_Phi/2.0 * Bv_parderiv(v*rho0)               &     ! 1/2 rho grad(v^2) 
                                             - vpar2_Phi*Bv_pbrack(Psi0, rho0*v)/2.0                           &     ! 1/2 rho grad(v^2)
-                                            - v*div_rhov_Phi*vpar0*B2)                                              ! vpar div(rho v)                                                                
+                                            - v*div_rhov_Phi*vpar0*B2                                         &     ! vpar div(rho v)
+                                            - vpar_ExB*v*rho0*B2*Bv_pbrack(vpar0, Phi)/Bv2)                         ! rho B2 (v_ExB . grad vpar)
 
       amat_semianalytic(var_vpar, var_rho)  = (1.d0 + zeta)*v*B2*rho*vpar0                                    &     ! rho B2 d(v_par)_dt  ! I think this is vpar B2 d(rho)_dt
                                             - tstep*theta*(vpar2/2.0 * Bv_parderiv(v*rho)                     &     ! 1/2 rho grad(v^2)
                                             - vpar2*Bv_pbrack(Psi0, rho*v)/2.0                                &     ! 1/2 rho grad(v^2)
-                                            - v*div_rhov_rho*vpar0*B2)                                              ! vpar div(rho v)                                                                  
+                                            - v*div_rhov_rho*vpar0*B2                                         &     ! vpar div(rho v)
+                                            - vpar_ExB*v*rho*B2*Bv_pbrack(vpar0, Phi0)/Bv2)                         ! rho B2 (v_ExB . grad vpar)
                                                                                                               
       amat_semianalytic(var_vpar, var_vpar) = (1.d0 + zeta)*v*B2*rho0*vpar                                    &     ! rho B2 d(v_par)_dt                                                                                  
                                             - tstep*theta*(vpar2_vpar/2.0 * Bv_parderiv(v*rho0)               &     ! 1/2 rho grad(v^2)     
                                             - vpar2_vpar*Bv_pbrack(Psi0, rho0*v)/2.0                          &     ! 1/2 rho grad(v^2)
                                             - v*div_rhov_vpar*vpar0*B2                                        &     ! vpar div(rho v)
                                             - v*div_rhov0*vpar*B2                                             &     ! vpar div(rho v)
+                                            - vpar_ExB*v*rho0*B2*Bv_pbrack(vpar, Phi0)/Bv2                    &     ! rho B2 (v_ExB . grad vpar)
                                             - visco_par*gradprod(v, vpar)                                     &     ! ad-hoc parallel viscosity
                                             - (visco_par_par-visco_par)*B0_parderiv(v)*B0_parderiv(vpar)/B2   &     ! ad-hoc parallel viscosity
                                             - visco_par_num*Lap(v)*Lap(vpar))                                       ! ad-hoc parallel hyper viscosity

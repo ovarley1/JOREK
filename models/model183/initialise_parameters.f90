@@ -55,7 +55,7 @@ namelist /in1/  tstep, nstep, tstep_n, nstep_n,                     &
                 D_par, D_perp,                                      &
                 maintain_profiles,                                  &
                 particlesource, heatsource,                         &
-                heatsource_i, heatsource_e, tauIC,                  &
+                heatsource_i, heatsource_e, tauIC, vpar_ExB,        &
                 eta_num, visco_num, visco_par_num, D_perp_num,      &
                 ZK_perp_num,                                        &
                 pellet_amplitude, pellet_R, pellet_Z, pellet_phi,   &
