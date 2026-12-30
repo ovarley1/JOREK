@@ -1924,7 +1924,8 @@ module vacuum_response
     use global_distributed_matrix, only: det_row_col, det_sparse_pos
     use basis_at_gaussian, only: H1, H1_s, HZ
 #ifdef STELLARATOR_MODEL
-    use phys_module, only: t_now, t_start, F0
+    use phys_module, only: t_now, t_start, F0, time_evol_theta
+    use mod_parameters, only: jorek_model
 #else
     use phys_module, only: t_now, t_start
 #endif
@@ -1960,6 +1961,7 @@ module vacuum_response
     real*8              :: R_3d(n_plane, n_gauss), R_s_3d(n_plane, n_gauss), Z_s_3d(n_plane, n_gauss)
     real*8              :: R_p_3d(n_plane, n_gauss), Z_p_3d(n_plane, n_gauss)
 #endif
+    real*8   :: theta_lhs                   ! time weight of the implicit (delta Psi) vacuum contribution to the lhs
     real*8   :: common_prefactor
     integer  :: m_bndelem                   ! Boundary element index
     type(type_bnd_element) :: bndelem_m     ! Boundary element corresponding to index m_bndelem
@@ -2057,6 +2059,15 @@ module vacuum_response
     end if
 #endif
 
+    ! --- Time weight of the implicit vacuum contribution. It must equal the weight of the volume part of the
+    !     current definition equation: 1 in the tokamak models, theta in model 183 (model183/mod_equations.f90).
+    !     Only for the no-wall / ideal-wall response: with a resistive wall the rhs also contains the change of the
+    !     wall currents over the time step, which would need the same weight.
+    theta_lhs = 1.d0
+#ifdef STELLARATOR_MODEL
+    if ( CARIDDI_mode .and. (jorek_model == 183) .and. (.not. resistive_wall) ) theta_lhs = time_evol_theta
+#endif
+
 #ifdef __GFORTRAN__
     wgauss_copy(1:4) = wgauss(1:4)
 #endif
@@ -2072,7 +2083,7 @@ module vacuum_response
 #ifdef STELLARATOR_MODEL
     !$omp   CARIDDI_mode, dA_3d,                                                                              &
 #endif
-    !$omp   starwall_equil_coils,  Y_coils0,rhs_contrib_arr, resistive_wall) &
+    !$omp   starwall_equil_coils,  Y_coils0,rhs_contrib_arr, resistive_wall, theta_lhs) &
     !$omp private(m_bndelem, bndelem_m, x_s, y_s, l_vertex, l_dof, l_node,l_dir, l_node_bnd,                  &
     !$omp   l_index, l_size, l_tor, l_row_j, l_row_psi, ms, dA, m_plane,common_prefactor,                     &
     !$omp   testfunc_l, i_vertex, i_dof, i_node, i_dir, i_node_bnd, i_index, i_size, i_starwall,              &
@@ -2215,7 +2226,7 @@ module vacuum_response
                         sparsepos_pp = det_sparse_pos(l_row_psi, j_col_psi, index_min, a_mat)
 
                         ! --- Vacuum response contribution to the lhs of the current equation
-                        amat_contrib = - common_prefactor * response_m_e(i_resp, j_resp)
+                        amat_contrib = - theta_lhs * common_prefactor * response_m_e(i_resp, j_resp)
                         !$omp atomic
                         a_mat%val(sparsepos_jp) = a_mat%val(sparsepos_jp) + amat_contrib
 
